@@ -18,8 +18,8 @@ jobs:
           script: |
             set -e
             cd /home/ec2-user/ytstreamlive
-            test -f .env || { echo "Refusing to deploy: .env is missing" >&2; exit 1; }
+            if [ ! -f .env ]; then echo "Refusing to deploy: .env is missing" >&2; exit 1; fi
             git pull --ff-only origin main
-            test -f .env || { echo "Refusing to restart: .env is missing after git pull" >&2; exit 1; }
+            if [ ! -f .env ]; then echo "Refusing to restart: .env is missing after git pull" >&2; exit 1; fi
             npm ci --omit=dev
             pm2 restart ytstreamlive --update-env
