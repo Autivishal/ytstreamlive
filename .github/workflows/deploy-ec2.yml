@@ -1,0 +1,25 @@
+name: Deploy to EC2
+
+on:
+  push:
+    branches:
+      - main
+
+jobs:
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Deploy over SSH
+        uses: appleboy/ssh-action@v1.0.3
+        with:
+          host: ${{ secrets.EC2_HOST }}
+          username: ${{ secrets.EC2_USER }}
+          key: ${{ secrets.EC2_SSH_KEY }}
+          script: |
+            set -e
+            cd /home/ec2-user/ytstreamlive
+            test -f .env || { echo "Refusing to deploy: .env is missing" >&2; exit 1; }
+            git pull --ff-only origin main
+            test -f .env || { echo "Refusing to restart: .env is missing after git pull" >&2; exit 1; }
+            npm ci --omit=dev
+            pm2 restart ytstreamlive --update-env
