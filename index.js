@@ -13,7 +13,30 @@ const { S3Client, GetObjectCommand } = require("@aws-sdk/client-s3");
 const { getSignedUrl } = require("@aws-sdk/s3-request-presigner");
 const { Upload } = require("@aws-sdk/lib-storage");
 
+// Keep warnings and errors timestamped in PM2 logs for easier incident diagnosis.
+for (const method of ["warn", "error"]) {
+    const original = console[method].bind(console);
+    console[method] = (...args) => original(`[${new Date().toISOString()}]`, ...args);
+}
+
 const app = express();
+// Log each request path and its outcome; omit query strings to avoid logging secrets.
+app.use((req, res, next) => {
+    const startedAt = Date.now();
+    const requestPath = req.path;
+    console.log(`[HTTP REQUEST] ${new Date().toISOString()} ${req.method} ${requestPath}`);
+
+    res.on("finish", () => {
+        console.log(`[HTTP RESPONSE] ${new Date().toISOString()} ${req.method} ${requestPath} ${res.statusCode} ${Date.now() - startedAt}ms`);
+    });
+    res.on("close", () => {
+        if (!res.writableFinished) {
+            console.warn(`[HTTP ABORTED] ${req.method} ${requestPath} after ${Date.now() - startedAt}ms`);
+        }
+    });
+
+    next();
+});
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 
