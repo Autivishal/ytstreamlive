@@ -101,12 +101,44 @@ function deleteExistingVideoCaches() {
     deleteVideoCachesInDirectory(os.tmpdir(), "legacy /tmp cache");
 }
 
-function cleanupCacheIfUnused(cachePath, reason) {
-    if (!isManagedVideoCachePath(cachePath)) return;
+function deleteUnusedVideoCaches(reason) {
+    const activeCachePaths = new Set();
     for (const stream of activeStreams.values()) {
-        if (stream.resolvedUrl === cachePath) return;
+        if (isManagedVideoCachePath(stream.resolvedUrl)) {
+            activeCachePaths.add(path.resolve(stream.resolvedUrl));
+        }
     }
-    deleteManagedVideoCache(cachePath, reason);
+
+    for (const [cachePath, count] of stoppingCacheCounts.entries()) {
+        if (count > 0) activeCachePaths.add(cachePath);
+    }
+
+    let entries;
+    try {
+        entries = fs.readdirSync(VIDEO_CACHE_DIR);
+    } catch (err) {
+        console.error(`[VIDEO CACHE CLEANUP ERROR] Could not scan ${VIDEO_CACHE_DIR}: ${err.message}`);
+        return;
+    }
+
+    let deletedCount = 0;
+    for (const entry of entries) {
+        if (!entry.startsWith(VIDEO_CACHE_PREFIX) || !entry.endsWith(VIDEO_CACHE_SUFFIX)) continue;
+        const filePath = path.join(VIDEO_CACHE_DIR, entry);
+        if (activeCachePaths.has(path.resolve(filePath))) continue;
+        try {
+            fs.unlinkSync(filePath);
+            deletedCount++;
+        } catch (err) {
+            if (err.code !== "ENOENT") {
+                console.error(`[VIDEO CACHE CLEANUP ERROR] Could not delete ${filePath}: ${err.message}`);
+            }
+        }
+    }
+
+    if (deletedCount > 0) {
+        console.log(`[VIDEO CACHE CLEANUP] Deleted ${deletedCount} unused cached video file(s) (${reason}).`);
+    }
 }
 
 // Helper function to resolve S3 URLs into 24-hour Presigned GET URLs for FFmpeg access
@@ -317,6 +349,7 @@ async function resolveRtmpTargetAddress(streamKey) {
 }
 
 const activeStreams = new Map(); // Key: streamId
+const stoppingCacheCounts = new Map();
 const MAX_CONCURRENT_STREAMS = 10; // Safety cap for Render Free Tier (512 MB RAM)
 const MAX_STREAM_DURATION_MS = 12 * 60 * 60 * 1000; // 12-hour limit per stream
 
@@ -382,6 +415,14 @@ function stopAndRemoveStream(streamId) {
 
     const cachePath = stream.resolvedUrl;
     const processInstance = stream.ffmpegProcess;
+    const managedCachePath = isManagedVideoCachePath(cachePath) ? path.resolve(cachePath) : null;
+    const processIsRunning = processInstance
+        && processInstance.exitCode === null
+        && processInstance.signalCode === null;
+
+    if (processIsRunning && managedCachePath) {
+        stoppingCacheCounts.set(managedCachePath, (stoppingCacheCounts.get(managedCachePath) || 0) + 1);
+    }
 
     stream.isStreamActive = false;
 
@@ -402,12 +443,20 @@ function stopAndRemoveStream(streamId) {
     activeStreams.delete(streamId);
     console.log(`[STREAM REMOVED] Stream ${streamId} successfully terminated and removed.`);
 
-    if (processInstance && processInstance.exitCode === null && processInstance.signalCode === null) {
+    if (processIsRunning) {
         processInstance.once("close", () => {
-            cleanupCacheIfUnused(cachePath, "stream stopped");
+            if (managedCachePath) {
+                const remainingCount = (stoppingCacheCounts.get(managedCachePath) || 1) - 1;
+                if (remainingCount > 0) {
+                    stoppingCacheCounts.set(managedCachePath, remainingCount);
+                } else {
+                    stoppingCacheCounts.delete(managedCachePath);
+                }
+            }
+            deleteUnusedVideoCaches("stream stopped");
         });
     } else {
-        cleanupCacheIfUnused(cachePath, "stream stopped");
+        deleteUnusedVideoCaches("stream stopped");
     }
     return true;
 }
