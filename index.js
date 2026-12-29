@@ -40,6 +40,65 @@ app.use((req, res, next) => {
 app.use(express.json());
 app.use(express.static(path.join(__dirname, "public")));
 
+const VIDEO_CACHE_PREFIX = "cache_video_";
+const VIDEO_CACHE_SUFFIX = ".mp4";
+
+function isManagedVideoCachePath(filePath) {
+    if (typeof filePath !== "string") return false;
+    const fileName = path.basename(filePath);
+    return path.dirname(filePath) === os.tmpdir()
+        && fileName.startsWith(VIDEO_CACHE_PREFIX)
+        && fileName.endsWith(VIDEO_CACHE_SUFFIX);
+}
+
+function deleteManagedVideoCache(filePath, reason) {
+    if (!isManagedVideoCachePath(filePath)) return;
+
+    fs.unlink(filePath, (unlinkErr) => {
+        if (!unlinkErr) {
+            console.log(`[VIDEO CACHE CLEANUP] Deleted ${path.basename(filePath)} (${reason}).`);
+        } else if (unlinkErr.code !== "ENOENT") {
+            console.error(`[VIDEO CACHE CLEANUP ERROR] Could not delete ${filePath}: ${unlinkErr.message}`);
+        }
+    });
+}
+
+function deleteExistingVideoCaches() {
+    let entries;
+    try {
+        entries = fs.readdirSync(os.tmpdir());
+    } catch (err) {
+        console.error(`[VIDEO CACHE CLEANUP ERROR] Could not read temp directory: ${err.message}`);
+        return;
+    }
+
+    let deletedCount = 0;
+    for (const entry of entries) {
+        if (!entry.startsWith(VIDEO_CACHE_PREFIX) || !entry.endsWith(VIDEO_CACHE_SUFFIX)) continue;
+        const filePath = path.join(os.tmpdir(), entry);
+        try {
+            fs.unlinkSync(filePath);
+            deletedCount++;
+        } catch (err) {
+            if (err.code !== "ENOENT") {
+                console.error(`[VIDEO CACHE CLEANUP ERROR] Could not delete ${filePath}: ${err.message}`);
+            }
+        }
+    }
+
+    if (deletedCount > 0) {
+        console.log(`[VIDEO CACHE CLEANUP] Deleted ${deletedCount} previous cached video file(s).`);
+    }
+}
+
+function cleanupCacheIfUnused(cachePath, reason) {
+    if (!isManagedVideoCachePath(cachePath)) return;
+    for (const stream of activeStreams.values()) {
+        if (stream.resolvedUrl === cachePath) return;
+    }
+    deleteManagedVideoCache(cachePath, reason);
+}
+
 // Helper function to resolve S3 URLs into 24-hour Presigned GET URLs for FFmpeg access
 async function resolveStreamableUrl(videoUrl) {
     if (!videoUrl) return videoUrl;
@@ -178,6 +237,7 @@ async function prepareLocalVideoFile(videoUrl) {
         return localCachePath;
     } catch (httpErr) {
         console.error(`[VIDEO CACHE ERROR] Download failed: ${httpErr.message}. Passing original URL to FFmpeg...`);
+        deleteManagedVideoCache(localCachePath, "failed download");
         return await resolveStreamableUrl(trimmedUrl);
     }
 }
@@ -310,6 +370,9 @@ function stopAndRemoveStream(streamId) {
     const stream = activeStreams.get(streamId);
     if (!stream) return false;
 
+    const cachePath = stream.resolvedUrl;
+    const processInstance = stream.ffmpegProcess;
+
     stream.isStreamActive = false;
 
     if (stream.durationTimeout) {
@@ -317,15 +380,25 @@ function stopAndRemoveStream(streamId) {
         stream.durationTimeout = null;
     }
 
-    if (stream.ffmpegProcess) {
+    if (processInstance) {
         try {
-            stream.ffmpegProcess.kill("SIGTERM");
-        } catch (e) {}
-        stream.ffmpegProcess = null;
+            processInstance.kill("SIGTERM");
+        } catch (e) {
+            console.warn(`[STREAM STOP WARN] Failed to terminate FFmpeg process for ${streamId}: ${e.message}`);
+        }
     }
+    stream.ffmpegProcess = null;
 
     activeStreams.delete(streamId);
     console.log(`[STREAM REMOVED] Stream ${streamId} successfully terminated and removed.`);
+
+    if (processInstance && processInstance.exitCode === null && processInstance.signalCode === null) {
+        processInstance.once("close", () => {
+            cleanupCacheIfUnused(cachePath, "stream stopped");
+        });
+    } else {
+        cleanupCacheIfUnused(cachePath, "stream stopped");
+    }
     return true;
 }
 
@@ -806,6 +879,8 @@ app.listen(process.env.PORT || 3000, () => {
     } else {
         console.warn(`[CONFIG WARNING] API_TOKEN is missing or empty in environment!`);
     }
+
+    deleteExistingVideoCaches();
 
     // Start 14-minute Heartbeat service
     startHeartbeat();
