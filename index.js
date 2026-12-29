@@ -42,11 +42,16 @@ app.use(express.static(path.join(__dirname, "public")));
 
 const VIDEO_CACHE_PREFIX = "cache_video_";
 const VIDEO_CACHE_SUFFIX = ".mp4";
+const VIDEO_CACHE_DIR = process.env.VIDEO_CACHE_DIR
+    ? path.resolve(process.env.VIDEO_CACHE_DIR)
+    : path.join(__dirname, "cache", "videos");
+
+fs.mkdirSync(VIDEO_CACHE_DIR, { recursive: true });
 
 function isManagedVideoCachePath(filePath) {
     if (typeof filePath !== "string") return false;
     const fileName = path.basename(filePath);
-    return path.dirname(filePath) === os.tmpdir()
+    return path.dirname(path.resolve(filePath)) === VIDEO_CACHE_DIR
         && fileName.startsWith(VIDEO_CACHE_PREFIX)
         && fileName.endsWith(VIDEO_CACHE_SUFFIX);
 }
@@ -63,19 +68,19 @@ function deleteManagedVideoCache(filePath, reason) {
     });
 }
 
-function deleteExistingVideoCaches() {
+function deleteVideoCachesInDirectory(directory, reason) {
     let entries;
     try {
-        entries = fs.readdirSync(os.tmpdir());
+        entries = fs.readdirSync(directory);
     } catch (err) {
-        console.error(`[VIDEO CACHE CLEANUP ERROR] Could not read temp directory: ${err.message}`);
+        console.error(`[VIDEO CACHE CLEANUP ERROR] Could not read ${directory}: ${err.message}`);
         return;
     }
 
     let deletedCount = 0;
     for (const entry of entries) {
         if (!entry.startsWith(VIDEO_CACHE_PREFIX) || !entry.endsWith(VIDEO_CACHE_SUFFIX)) continue;
-        const filePath = path.join(os.tmpdir(), entry);
+        const filePath = path.join(directory, entry);
         try {
             fs.unlinkSync(filePath);
             deletedCount++;
@@ -87,8 +92,13 @@ function deleteExistingVideoCaches() {
     }
 
     if (deletedCount > 0) {
-        console.log(`[VIDEO CACHE CLEANUP] Deleted ${deletedCount} previous cached video file(s).`);
+        console.log(`[VIDEO CACHE CLEANUP] Deleted ${deletedCount} cached video file(s) from ${directory} (${reason}).`);
     }
+}
+
+function deleteExistingVideoCaches() {
+    deleteVideoCachesInDirectory(VIDEO_CACHE_DIR, "existing project cache");
+    deleteVideoCachesInDirectory(os.tmpdir(), "legacy /tmp cache");
 }
 
 function cleanupCacheIfUnused(cachePath, reason) {
@@ -157,7 +167,7 @@ async function prepareLocalVideoFile(videoUrl) {
     }
 
     const urlHash = crypto.createHash("md5").update(trimmedUrl.split("?")[0]).digest("hex").substring(0, 12);
-    const localCachePath = path.join(os.tmpdir(), `cache_video_${urlHash}.mp4`);
+    const localCachePath = path.join(VIDEO_CACHE_DIR, `cache_video_${urlHash}.mp4`);
 
     if (fs.existsSync(localCachePath) && fs.statSync(localCachePath).size > 0) {
         const sizeMB = (fs.statSync(localCachePath).size / (1024 * 1024)).toFixed(2);
