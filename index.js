@@ -24,10 +24,11 @@ const app = express();
 app.use((req, res, next) => {
     const startedAt = Date.now();
     const requestPath = req.path;
-    console.log(`[HTTP REQUEST] ${new Date().toISOString()} ${req.method} ${requestPath}`);
-
     res.on("finish", () => {
-        console.log(`[HTTP RESPONSE] ${new Date().toISOString()} ${req.method} ${requestPath} ${res.statusCode} ${Date.now() - startedAt}ms`);
+        const durationMs = Date.now() - startedAt;
+        if (res.statusCode >= 400 || durationMs >= 1000) {
+            console.log(`[HTTP RESPONSE] ${new Date().toISOString()} ${req.method} ${requestPath} ${res.statusCode} ${durationMs}ms`);
+        }
     });
     res.on("close", () => {
         if (!res.writableFinished) {
@@ -315,28 +316,41 @@ function getExpectedToken() {
     return (process.env.API_TOKEN || "").trim();
 }
 
+let resolvedFFmpegPath = null;
+let ffmpegBinaryLogged = false;
+
 // Determine the most reliable FFmpeg binary executable path
 function getExecutableFFmpegPath() {
+    if (resolvedFFmpegPath) return resolvedFFmpegPath;
     try {
         const test = spawnSync("ffmpeg", ["-version"]);
         if (test.status === 0) {
-            console.log("[FFmpeg BINARY] Using system-installed FFmpeg binary.");
-            return "ffmpeg";
+            resolvedFFmpegPath = "ffmpeg";
+            if (!ffmpegBinaryLogged) {
+                console.log("[FFmpeg BINARY] Using system-installed FFmpeg binary.");
+                ffmpegBinaryLogged = true;
+            }
+            return resolvedFFmpegPath;
         }
     } catch (e) {}
-    console.log("[FFmpeg BINARY] Using static FFmpeg package binary.");
-    return ffmpegPath;
+    resolvedFFmpegPath = ffmpegPath;
+    return resolvedFFmpegPath;
 }
 
 // Resolve RTMP domain names into IPv4 addresses using Node.js DNS to prevent static glibc SIGSEGV crashes in FFmpeg static binaries
+let resolvedRtmpIp = null;
+
 async function resolveRtmpTargetAddress(streamKey) {
     const rawHost = "a.rtmp.youtube.com";
-    let targetIp = rawHost;
+    let targetIp = resolvedRtmpIp || rawHost;
     try {
-        const resolved = await dns.promises.lookup(rawHost, { family: 4 });
-        if (resolved && resolved.address) {
-            targetIp = resolved.address;
-            console.log(`[DNS RESOLVE SUCCESS] Resolved YouTube RTMP host '${rawHost}' to IPv4 target: '${targetIp}'`);
+        if (!resolvedRtmpIp) {
+            const resolved = await dns.promises.lookup(rawHost, { family: 4 });
+            if (resolved && resolved.address) {
+                resolvedRtmpIp = resolved.address;
+                targetIp = resolvedRtmpIp;
+                console.log(`[DNS RESOLVE SUCCESS] Resolved YouTube RTMP host '${rawHost}' to IPv4 target: '${targetIp}'`);
+            }
         }
     } catch (dnsErr) {
         console.warn(`[DNS RESOLVE WARN] Could not resolve ${rawHost} to IPv4 (${dnsErr.message}). Falling back to domain name.`);
@@ -404,11 +418,6 @@ function spawnStreamLoop(streamId) {
 
     const activeFFmpegPath = getExecutableFFmpegPath();
 
-    console.log(`[FFmpeg ENGINE][${streamId}] Spawning stream loop iteration...`);
-    console.log(`[FFmpeg ENGINE][${streamId}] Binary path: ${activeFFmpegPath}`);
-    console.log(`[FFmpeg ENGINE][${streamId}] Input Source: ${stream.resolvedUrl.substring(0, 100)}...`);
-    console.log(`[FFmpeg ENGINE][${streamId}] Target RTMP: rtmp://a.rtmp.youtube.com/live2/${stream.maskedKey}`);
-
     const processInstance = spawn(activeFFmpegPath, [
         "-re",
         "-stream_loop", "-1",
@@ -446,7 +455,9 @@ function spawnStreamLoop(streamId) {
     });
 
     processInstance.on("close", (code, signal) => {
-        console.log(`[FFmpeg EXIT][${streamId}] Process exited with code ${code}, signal: ${signal}`);
+        if (code !== 255 || signal !== null) {
+            console.log(`[FFmpeg EXIT][${streamId}] Process exited with code ${code}, signal: ${signal}`);
+        }
         const currentStream = activeStreams.get(streamId);
         if (!currentStream) return;
 
@@ -490,7 +501,7 @@ function spawnStreamLoop(streamId) {
             }, retryDelayMs);
         } else {
             stopAndRemoveStream(streamId);
-            console.log(`[FFmpeg ENGINE][${streamId}] Stream stopped cleanly.`);
+            console.log(`[FFmpeg STOP][${streamId}] Stream stopped cleanly.`);
         }
     });
 }
