@@ -153,21 +153,17 @@ async function resolveStreamableUrl(videoUrl) {
     const trimmedUrl = String(videoUrl).trim();
 
     if (trimmedUrl.includes("s3.amazonaws.com") || trimmedUrl.includes(".s3.")) {
-        if (!trimmedUrl.includes("X-Amz-Signature")) {
-            try {
-                const parsed = new URL(trimmedUrl);
-                let keyPath = decodeURIComponent(parsed.pathname);
-                if (keyPath.startsWith(`/${bucketName}/`)) {
-                    keyPath = keyPath.substring(bucketName.length + 2);
-                } else if (keyPath.startsWith("/")) {
-                    keyPath = keyPath.substring(1);
-                }
-                s3Key = keyPath;
-            } catch (e) {
-                console.warn("[S3 URL PARSE WARN]", e.message);
+        try {
+            const parsed = new URL(trimmedUrl);
+            let keyPath = decodeURIComponent(parsed.pathname);
+            if (keyPath.startsWith(`/${bucketName}/`)) {
+                keyPath = keyPath.substring(bucketName.length + 2);
+            } else if (keyPath.startsWith("/")) {
+                keyPath = keyPath.substring(1);
             }
-        } else {
-            return trimmedUrl; // Already presigned
+            s3Key = keyPath;
+        } catch (e) {
+            console.warn("[S3 URL PARSE WARN]", e.message);
         }
     }
 
@@ -352,6 +348,55 @@ const activeStreams = new Map(); // Key: streamId
 const stoppingCacheCounts = new Map();
 const MAX_CONCURRENT_STREAMS = 10; // Safety cap for Render Free Tier (512 MB RAM)
 const MAX_STREAM_DURATION_MS = 12 * 60 * 60 * 1000; // 12-hour limit per stream
+const MAX_FFMPEG_RETRIES = 5;
+const INITIAL_FFMPEG_READY_MS = 3000;
+
+function redactUrlForLog(text) {
+    return String(text).replace(/(https?:\/\/\S+)\?[^\s]+/g, "$1?[REDACTED]");
+}
+
+function isFatalFfmpegInputError(stderr) {
+    return /HTTP error (403|404)|Server returned (403|404)|No such file or directory|Invalid data found|Could not find codec parameters|Failed to open.*input|Error opening input.*(403|404)/i.test(stderr);
+}
+
+function getFfmpegErrorSummary(stderr) {
+    const line = String(stderr).split(/\r?\n/)
+        .find(value => /HTTP error (403|404)|Server returned (403|404)|No such file or directory|Invalid data found|Could not find codec parameters|Failed to open.*input|Error opening input/i.test(value));
+    return redactUrlForLog(line || "Fatal FFmpeg input error");
+}
+
+function logSignificantFfmpegStderr(streamId, line) {
+    if (!/(HTTP error|Server returned|Error opening input|Invalid data found|No such file or directory|Could not find codec parameters|Connection refused|Connection timed out|Connection reset|Network is unreachable|Access denied|RTMP|Failed|Unable|Error)/i.test(line)) return;
+    console.error(`[FFmpeg STDERR][${streamId}] ${redactUrlForLog(line)}`);
+}
+
+function rejectInitialReady(stream, error) {
+    if (!stream.initialReadyPending) return;
+    stream.initialReadyPending = false;
+    if (stream.initialReadyTimer) clearTimeout(stream.initialReadyTimer);
+    stream.initialReadyReject(error);
+}
+
+function resolveInitialReady(stream) {
+    if (!stream.initialReadyPending) return;
+    stream.initialReadyPending = false;
+    if (stream.initialReadyTimer) clearTimeout(stream.initialReadyTimer);
+    stream.retryCount = 0;
+    stream.initialReadyResolve();
+}
+
+async function refreshRetryUrl(stream) {
+    if (!stream.videoUrl || isManagedVideoCachePath(stream.resolvedUrl)) return;
+    try {
+        const refreshedUrl = await resolveStreamableUrl(stream.videoUrl);
+        if (refreshedUrl && refreshedUrl !== stream.resolvedUrl) {
+            stream.resolvedUrl = refreshedUrl;
+            console.log(`[FFmpeg RETRY][${stream.streamId}] Refreshed stream input URL.`);
+        }
+    } catch (err) {
+        console.warn(`[FFmpeg RETRY WARN][${stream.streamId}] Could not refresh input URL: ${err.message}`);
+    }
+}
 
 function spawnStreamLoop(streamId) {
     const stream = activeStreams.get(streamId);
@@ -375,16 +420,29 @@ function spawnStreamLoop(streamId) {
     ]);
 
     stream.ffmpegProcess = processInstance;
+    stream.ffmpegStderrBuffer = "";
+
+    if (stream.initialReadyPending) {
+        stream.initialReadyTimer = setTimeout(() => {
+            resolveInitialReady(stream);
+            console.log(`[FFmpeg READY][${streamId}] FFmpeg remained active for ${INITIAL_FFMPEG_READY_MS / 1000}s.`);
+        }, INITIAL_FFMPEG_READY_MS);
+    }
 
     processInstance.stderr.on("data", data => {
-        const line = data.toString().trim();
-        if (line) {
-            console.log(`[FFmpeg STDERR][${streamId}] ${line}`);
+        const stderrText = data.toString();
+        stream.ffmpegStderrBuffer = (stream.ffmpegStderrBuffer + stderrText).slice(-20000);
+        for (const line of stderrText.split(/\r?\n/)) {
+            if (line.trim()) logSignificantFfmpegStderr(streamId, line.trim());
         }
     });
 
     processInstance.on("error", err => {
         console.error(`[FFmpeg PROCESS ERROR][${streamId}]`, err);
+        if (stream.initialReadyPending) {
+            rejectInitialReady(stream, err);
+            stopAndRemoveStream(streamId);
+        }
     });
 
     processInstance.on("close", (code, signal) => {
@@ -393,15 +451,43 @@ function spawnStreamLoop(streamId) {
         if (!currentStream) return;
 
         currentStream.ffmpegProcess = null;
+        const fatalInputError = isFatalFfmpegInputError(currentStream.ffmpegStderrBuffer);
 
         // Auto-restart loop if streaming is active for this stream and not stopped explicitly by user
         if (currentStream.isStreamActive) {
-            console.log(`[FFmpeg ENGINE][${streamId}] FFmpeg exited. Auto-restarting stream loop in 2s...`);
-            setTimeout(() => {
+            if (fatalInputError) {
+                const fatalSummary = getFfmpegErrorSummary(currentStream.ffmpegStderrBuffer);
+                if (currentStream.initialReadyPending) {
+                    rejectInitialReady(currentStream, new Error(fatalSummary));
+                }
+                console.error(`[FFmpeg FATAL][${streamId}] Fatal input error. Stream stopped. ${getFfmpegErrorSummary(currentStream.ffmpegStderrBuffer)}`);
+                stopAndRemoveStream(streamId);
+                return;
+            }
+
+            if (currentStream.initialReadyPending) {
+                rejectInitialReady(currentStream, new Error(`FFmpeg exited before readiness (code ${code})`));
+                stopAndRemoveStream(streamId);
+                return;
+            }
+
+            if (currentStream.retryCount >= MAX_FFMPEG_RETRIES) {
+                console.error(`[FFmpeg RETRY LIMIT][${streamId}] Retry limit reached (${MAX_FFMPEG_RETRIES}). Stream stopped.`);
+                stopAndRemoveStream(streamId);
+                return;
+            }
+
+            currentStream.retryCount++;
+            const retryDelayMs = Math.min(2000 * (2 ** (currentStream.retryCount - 1)), 30000);
+            console.warn(`[FFmpeg RETRY][${streamId}] Retry ${currentStream.retryCount}/${MAX_FFMPEG_RETRIES} in ${retryDelayMs / 1000}s.`);
+            setTimeout(async () => {
+                const retryStream = activeStreams.get(streamId);
+                if (!retryStream || !retryStream.isStreamActive) return;
+                await refreshRetryUrl(retryStream);
                 if (activeStreams.has(streamId) && activeStreams.get(streamId).isStreamActive) {
                     spawnStreamLoop(streamId);
                 }
-            }, 2000);
+            }, retryDelayMs);
         } else {
             stopAndRemoveStream(streamId);
             console.log(`[FFmpeg ENGINE][${streamId}] Stream stopped cleanly.`);
@@ -696,6 +782,12 @@ app.post("/start-stream", async (req, res) => {
     const resolvedUrl = await prepareLocalVideoFile(videoUrl);
     const rtmpTargetUrl = await resolveRtmpTargetAddress(cleanKey);
     const maskedKey = cleanKey.length > 8 ? cleanKey.substring(0, 4) + "..." + cleanKey.substring(cleanKey.length - 4) : "****";
+    let initialReadyResolve;
+    let initialReadyReject;
+    const initialReadyPromise = new Promise((resolve, reject) => {
+        initialReadyResolve = resolve;
+        initialReadyReject = reject;
+    });
 
     const durationTimeout = setTimeout(() => {
         console.log(`[FFmpeg TIMEOUT][${streamId}] 12-hour limit reached. Auto-stopping stream.`);
@@ -712,11 +804,28 @@ app.post("/start-stream", async (req, res) => {
         ffmpegProcess: null,
         startTime: Date.now(),
         isStreamActive: true,
-        durationTimeout
+        durationTimeout,
+        retryCount: 0,
+        ffmpegStderrBuffer: "",
+        initialReadyPromise,
+        initialReadyResolve,
+        initialReadyReject,
+        initialReadyPending: true,
+        initialReadyTimer: null
     };
 
     activeStreams.set(streamId, streamEntry);
     spawnStreamLoop(streamId);
+
+    try {
+        await initialReadyPromise;
+    } catch (err) {
+        if (activeStreams.has(streamId)) stopAndRemoveStream(streamId);
+        return res.status(502).json({
+            success: false,
+            message: `FFmpeg failed to start: ${err.message}`
+        });
+    }
 
     res.json({
         success: true,
